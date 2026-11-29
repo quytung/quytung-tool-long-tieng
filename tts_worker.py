@@ -133,8 +133,11 @@ class Cosy:
         source = Path(sys.prefix) / "source"
         sys.path[:0] = [str(source), str(source / "third_party" / "Matcha-TTS")]
         from cosyvoice.cli.cosyvoice import AutoModel
+        from storage import DATA
+        revision = "29e01c4e8d000f4bcd70751be16fa94bf3d85a18"
+        model_dir = DATA / "models" / "cosyvoice3" / revision
         model = snapshot_download("FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
-                                  revision="29e01c4e8d000f4bcd70751be16fa94bf3d85a18",
+                                  revision=revision, local_dir=str(model_dir),
                                   allow_patterns=["cosyvoice3.yaml", "config.json", "configuration.json",
                                                   "campplus.onnx", "speech_tokenizer_v3.onnx", "llm.pt",
                                                   "flow.pt", "hift.pt", "CosyVoice-BlankEN/*"])
