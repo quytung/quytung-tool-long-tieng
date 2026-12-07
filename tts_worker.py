@@ -36,7 +36,8 @@ def wav_secs(p: Path) -> float:
         with wave.open(str(p), "rb") as f:
             return f.getnframes() / float(f.getframerate() or 1)
     except Exception:  # noqa: BLE001
-        return 0.0
+        import soundfile as sf
+        return sf.info(str(p)).duration
 
 
 def pick_device():
@@ -289,8 +290,11 @@ def main() -> None:
         st = time.time()
         try:
             eng.say(job, out)
-            if not out.is_file() or wav_secs(out) < 0.2:
-                raise RuntimeError("máy đọc chạy xong nhưng không ra tiếng")
+            if not out.is_file():
+                raise RuntimeError("Máy đọc chưa tạo file WAV.")
+            duration = wav_secs(out)
+            if duration < 0.2:
+                raise RuntimeError(f"WAV quá ngắn: {duration:.3f} giây ({out.stat().st_size} byte).")
             say(ok=True, out=str(out), secs=round(time.time() - st, 1))
         except Exception as ex:  # noqa: BLE001
             say(ok=False, error=f"{type(ex).__name__}: {str(ex)[:300]}", trace=traceback.format_exc()[-1200:])

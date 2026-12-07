@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from uuid import uuid4
 from pathlib import Path
 
 from storage import DATA, RUNTIME, WORK
@@ -56,11 +57,23 @@ def is_local(engine: str) -> bool:
 
 
 def env_dir(engine: str) -> Path:
+    if engine == "omni_local":
+        try:
+            name = (RUNTIME / "omnivoice.active").read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            pass
+        else:
+            if not re.fullmatch(r"omnivoice-[0-9a-f]{32}", name):
+                raise RuntimeError("Tệp chọn runtime OmniVoice bị hỏng. Bấm Cài lại.")
+            return RUNTIME / name
     return RUNTIME / ENGINES[engine]
 
 
 def env_python(engine: str) -> Path:
-    d = env_dir(engine)
+    return python_in(env_dir(engine))
+
+
+def python_in(d: Path) -> Path:
     return d / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
@@ -165,7 +178,7 @@ def _run(cmd: list[str], log, ok_fail: bool = False, timeout: int = 3600) -> int
         tail = (tail + [line])[-15:]
         # chỉ hiện các dòng có ý nghĩa, tránh ngập nhật ký
         if re.match(r"^(Collecting|Downloading|Installing|Successfully|ERROR|error|WARNING: (?!Retrying))", line) \
-                or "OK" in line or "LDR" in line:
+                or "depends on" in line or "conflict" in line.lower() or "OK" in line or "LDR" in line:
             if line != last:
                 log("    " + line[:200])
                 last = line
@@ -268,10 +281,31 @@ def install_cosy(py, runtime, cuda, log):
 
 def install(engine: str, log=print, sample: Path | None = None) -> str:
     """Cài 1 máy đọc từ đầu tới lúc đọc thử được 1 câu. Trả về dòng tóm tắt."""
+    if engine != "omni_local":
+        d = env_dir(engine)
+        stop(engine)
+        shutil.rmtree(d, ignore_errors=True)
+        return _install_runtime(engine, d, log, sample)
+
+    # A venv embeds its absolute path. Build it in its final location and
+    # publish only the small pointer after a successful synthesis.
+    d = RUNTIME / f"omnivoice-{uuid4().hex}"
+    pointer = d.with_suffix(".active.tmp")
+    try:
+        stop(engine)
+        summary = _install_runtime(engine, d, log, sample)
+        pointer.write_text(d.name, encoding="ascii")
+        pointer.replace(RUNTIME / "omnivoice.active")
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    finally:
+        pointer.unlink(missing_ok=True)
+    return summary
+
+
+def _install_runtime(engine, d, log, sample):
     name = ENGINES[engine]
-    d = env_dir(engine)
-    stop(engine)
-    shutil.rmtree(d, ignore_errors=True)
     d.parent.mkdir(parents=True, exist_ok=True)
     card, cuda = nvidia()
     log(f"[1/4] Dò máy: {'card ' + card + f' (CUDA {cuda[0]}.{cuda[1]})' if card else 'không có card NVIDIA → chạy CPU'}")
@@ -289,7 +323,7 @@ def install(engine: str, log=print, sample: Path | None = None) -> str:
             _run([str(boot), "-m", "uv", "venv", "--python", "3.11", "--seed", str(d)], log)
     else:
         _run([base, "-m", "venv", "--clear", str(d)], log)
-    py = env_python(engine)
+    py = python_in(d)
     if not py.is_file():
         raise InstallError(f"Không dựng được môi trường Python ở {d}.")
     _run([str(py), "-m", "pip", "install", "--upgrade", "pip", "wheel"], log)
@@ -303,13 +337,13 @@ def install(engine: str, log=print, sample: Path | None = None) -> str:
                 "Cài lại để chạy bằng card. Tạm cài bản CPU.")
         idx = ["--index-url", f"https://download.pytorch.org/whl/{tag}"] if tag else []
         if tag or platform.system() != "Linux":
-            _pip(py, ["torch>=2.8", "torchaudio>=2.8", *idx], log)
+            _pip(py, ["torch==2.8.0", "torchaudio==2.8.0", *idx], log)
         else:   # Linux không card: bản CPU nhẹ hơn nhiều
-            _pip(py, ["torch>=2.8", "torchaudio>=2.8", "--index-url", "https://download.pytorch.org/whl/cpu"], log)
+            _pip(py, ["torch==2.8.0", "torchaudio==2.8.0", "--index-url", "https://download.pytorch.org/whl/cpu"], log)
         log("[3/4] Cài OmniVoice…")
-        if _pip(py, ["omnivoice", "soundfile"], log, ok_fail=True) != 0:
+        if _pip(py, ["omnivoice==0.2.1", "soundfile"], log, ok_fail=True) != 0:
             log("  Bản PyPI lỗi, cài thẳng từ GitHub…")
-            _pip(py, ["git+https://github.com/k2-fsa/OmniVoice.git", "soundfile"], log)
+            _pip(py, ["https://github.com/k2-fsa/OmniVoice/archive/4d5ed0f0621507e8aebd4560bde316549e85c553.zip", "soundfile"], log)
         if tag:
             gpu_note = _gpu_ok(py)
     elif name == "pocket":
@@ -372,7 +406,17 @@ def install(engine: str, log=print, sample: Path | None = None) -> str:
     if name == "cosyvoice":
         sample = d / "source" / "asset" / "zero_shot_prompt.wav"
         reference_text = "希望你以后能够做的比我还好呦。"
-    secs = synth(engine, text, sample, test, log=log, lang="en", ref_text=reference_text)
+    if engine == "omni_local":
+        worker = _Worker(engine, log, "auto", python=py)
+        try:
+            result = worker.say({"text": text, "ref": str(sample or ""), "out": str(test), "steps": 32}, log)
+            if not result.get("ok"):
+                raise InstallError(result.get("error") or "OmniVoice không xuất được WAV thử.")
+            secs = result["secs"]
+        finally:
+            worker.kill()
+    else:
+        secs = synth(engine, text, sample, test, log=log, lang="en", ref_text=reference_text)
     summary = f"{gpu_note} · câu thử {secs:.1f}s"
     (d / ".ok").write_text(summary, encoding="utf-8")
     log(f"✔ Cài xong {LABELS[engine].split(' (')[0]}: {summary}")
@@ -381,12 +425,12 @@ def install(engine: str, log=print, sample: Path | None = None) -> str:
 
 # ─────────────────────────────── chạy đọc ───────────────────────────────
 class _Worker:
-    def __init__(self, engine: str, log, device: str):
+    def __init__(self, engine: str, log, device: str, python=None):
         self.device = device
         self.engine = engine
         self.lock = threading.Lock()
         self.q: queue.Queue = queue.Queue()
-        py = env_python(engine)
+        py = python or env_python(engine)
         if not py.is_file():
             raise RuntimeError(f"Chưa cài máy đọc «{LABELS[engine]}». Vào Cài đặt › Giọng đọc, bấm «Cài máy đọc».")
         self.p = subprocess.Popen([str(py), str(WORKER), ENGINES[engine], device], stdin=subprocess.PIPE,
@@ -454,6 +498,7 @@ class _Worker:
         try:
             if self.p.poll() is None:
                 self.p.kill()
+                self.p.wait(timeout=10)
         except Exception:  # noqa: BLE001
             pass
 
@@ -495,6 +540,13 @@ def synth(engine: str, text: str, sample: Path | None, out: Path, log=print, lan
         msg = w.say(job, log)
         if msg.get("ok"):
             return float(msg.get("secs") or 0)
+        if engine == "omni_local" and "cuda error:" in msg.get("error", "").lower():
+            with _GUARD:
+                if _WORKERS.get(engine) is w:
+                    _WORKERS.pop(engine).kill()
+            if attempt == 1:
+                log("Lỗi CUDA. Nạp lại OmniVoice và thử lại câu hiện tại một lần.")
+                continue
         if msg.get("dead") and attempt == 1:
             log("  Máy đọc tắt giữa chừng, khởi động lại…")
             continue
