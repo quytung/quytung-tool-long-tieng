@@ -195,6 +195,27 @@ def _pip(py: Path, args: list[str], log, ok_fail: bool = False) -> int:
     return _run([str(py), "-m", "pip", "install", "--prefer-binary", *args], log, ok_fail)
 
 
+def _prepare_omni_imports(py, windows_cuda, log):
+    """Probe the actual venv before downloading model weights."""
+    if windows_cuda:
+        requirement = "triton-windows>=3.4,<3.5"
+        args = ["--only-binary=:all:", requirement]
+        try:
+            _pip(py, args, log)
+        except InstallError as exc:
+            details = str(exc).lower()
+            if "no matching distribution" in details:
+                raise InstallError(f"{exc}\nTriton 3.4 cần Python Windows x64 có wheel tương thích. "
+                                   "Cài Python 3.11 hoặc 3.12 x64 rồi bấm Cài lại.") from exc
+            if not any(reason in details for reason in ("invalid wheel", "is invalid", "badzipfile", "bad zip")):
+                raise
+            log("Gói Triton tải về bị hỏng. Tải lại một lần, bỏ qua cache pip.")
+            _pip(py, ["--no-cache-dir", *args], log)
+        _run([str(py), "-c", "import torch, triton, triton.language; "
+              "print('OK Torch', torch.__version__, 'Triton', triton.__version__)"], log)
+    _run([str(py), "-c", "from omnivoice import OmniVoice; print('OK OmniVoice')"], log)
+
+
 def _gpu_ok(py: Path) -> str:
     r = subprocess.run([str(py), "-c",
                         "import torch\ntry:\n x=torch.zeros(8,8,device='cuda');(x+1).sum().item()\n"
@@ -344,6 +365,7 @@ def _install_runtime(engine, d, log, sample):
         if _pip(py, ["omnivoice==0.2.1", "soundfile"], log, ok_fail=True) != 0:
             log("  Bản PyPI lỗi, cài thẳng từ GitHub…")
             _pip(py, ["https://github.com/k2-fsa/OmniVoice/archive/4d5ed0f0621507e8aebd4560bde316549e85c553.zip", "soundfile"], log)
+        _prepare_omni_imports(py, os.name == "nt" and bool(tag), log)
         if tag:
             gpu_note = _gpu_ok(py)
     elif name == "pocket":
@@ -490,8 +512,12 @@ class _Worker:
             if not self.alive():
                 return {"ok": False, "dead": True, "error": "máy đọc đã tắt"}
             assert self.p.stdin
-            self.p.stdin.write(json.dumps(job, ensure_ascii=False) + "\n")
-            self.p.stdin.flush()
+            try:
+                self.p.stdin.write(json.dumps(job, ensure_ascii=False) + "\n")
+                self.p.stdin.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                self.kill()
+                return {"ok": False, "dead": True, "error": "Máy đọc ngắt kết nối khi nhận câu."}
             return self._wait(TIMEOUT_SENT, log)
 
     def kill(self):
@@ -540,13 +566,17 @@ def synth(engine: str, text: str, sample: Path | None, out: Path, log=print, lan
         msg = w.say(job, log)
         if msg.get("ok"):
             return float(msg.get("secs") or 0)
-        if engine == "omni_local" and "cuda error:" in msg.get("error", "").lower():
+        error = msg.get("error", "").lower()
+        cuda_oom = "cuda out of memory" in error or "cuda error: out of memory" in error
+        if engine == "omni_local" and ("cuda error:" in error or cuda_oom):
             with _GUARD:
                 if _WORKERS.get(engine) is w:
                     _WORKERS.pop(engine).kill()
             if attempt == 1:
                 log("Lỗi CUDA. Nạp lại OmniVoice và thử lại câu hiện tại một lần.")
                 continue
+            if cuda_oom:
+                msg["error"] += " · Hãy đóng ứng dụng dùng GPU hoặc tạo bài mới với thiết bị CPU."
         if msg.get("dead") and attempt == 1:
             log("  Máy đọc tắt giữa chừng, khởi động lại…")
             continue
